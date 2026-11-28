@@ -4,6 +4,7 @@
 Do not read 28 GB of frame payload merely to obtain a packet offset list.
 Actual payload bytes and independent codec decoding remain separate checks.
 """
+from bisect import bisect_right
 import struct
 
 
@@ -35,7 +36,7 @@ def table(data,columns,width=4):
 
 
 def raw_packets(reader,stream_index=0):
-    at=0;moov=None
+    at=0;moov=None;media=[]
     while at<reader.size:
         if reader.size-at<8:raise ValueError('Short top-level box')
         head=reader.read_at(at,min(16,reader.size-at));size,kind=struct.unpack_from('>I4s',head);offset=8
@@ -47,8 +48,11 @@ def raw_packets(reader,stream_index=0):
         if kind==b'moov':
             if moov is not None or size>16*1024*1024:raise ValueError('One bounded moov required')
             moov=reader.read_at(at+offset,size-offset)
+        elif kind==b'mdat':
+            media.append((at+offset,at+size))
         at+=size
     if moov is None:raise ValueError('Movie metadata missing')
+    media_starts=[start for start,_ in media]
     tracks=[body for kind,body in boxes(moov) if kind==b'trak']
     if len(tracks)!=1:raise ValueError('Single-track RAW movie required')
     mdia=one(tracks[0],b'mdia');handler=one(mdia,b'hdlr')
@@ -74,6 +78,10 @@ def raw_packets(reader,stream_index=0):
         while rule+1<len(mapping) and mapping[rule+1][0]<=chunk:rule+=1
         for _ in range(mapping[rule][1]):
             if sample>=count or not lengths[sample] or offset>reader.size-lengths[sample]:raise ValueError('Sample range bound')
+            # A sample must fit in one payload, excluding headers and metadata.
+            # File-order spans allow binary search even for reordered chunks.
+            span=bisect_right(media_starts,offset)-1
+            if span<0 or lengths[sample]>media[span][1]-offset:raise ValueError('Sample outside media payload')
             positions.append(offset);offset+=lengths[sample];sample+=1
     if sample!=count:raise ValueError('Incomplete sample mapping')
     durations=[]
